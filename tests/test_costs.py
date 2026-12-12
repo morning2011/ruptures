@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 from ruptures import Binseg
-from ruptures.costs import CostLinear, CostNormal, cost_factory
+from ruptures.costs import CostLinear, CostNormal, CostRbf, cost_factory
 from ruptures.costs.costml import CostMl
 from ruptures.datasets import pw_constant
 from ruptures.exceptions import NotEnoughPoints
@@ -237,3 +237,141 @@ def test_costl2_small_data():
         "got {computed_break_dict}.",
     )
     assert expected_break_dict == computed_break_dict, err_msg
+
+
+# Tests for CostRbf: scale invariance, default bandwidth and memory behaviour.
+def _sparse_counts(n_samples=400, seed=0):
+    """Sparse counting signal: mostly zeros, a few regimes of activity."""
+    rng = np.random.default_rng(seed)
+    levels = np.repeat(rng.choice([0.0, 2.0, 7.0], size=4), n_samples // 4)
+    mask = rng.random(n_samples) < 0.12
+    return np.where(mask, rng.poisson(levels + 0.5), 0.0)
+
+
+@pytest.mark.parametrize("scale", [1e-6, 1e-3, 1.0, 1e3, 1e6])
+def test_costrbf_scale_invariance_sparse(scale):
+    """Rescaling a sparse counting signal must not change the cost."""
+    signal = _sparse_counts()
+    reference = CostRbf().fit(signal)
+    scaled = CostRbf().fit(signal * scale)
+    # Same kernel: gamma scales as the inverse of the squared unit.
+    assert scaled.gamma == pytest.approx(reference.gamma / scale**2, rel=1e-9)
+    for start, end in [(0, 100), (37, 250), (100, 400)]:
+        assert scaled.error(start, end) == pytest.approx(
+            reference.error(start, end), rel=1e-4, abs=1e-4
+        )
+
+
+@pytest.mark.parametrize("scale", [1e-6, 1e-3, 1.0, 1e3, 1e6])
+def test_costrbf_scale_invariance_quantized(scale):
+    """Rescaling a quantized (integer-valued) signal must not change the cost."""
+    rng = np.random.default_rng(3)
+    signal = np.repeat(rng.normal(size=5), 80)
+    signal = np.round(signal + rng.normal(size=signal.size))
+    reference = CostRbf().fit(signal)
+    scaled = CostRbf().fit(signal * scale)
+    assert scaled.gamma == pytest.approx(reference.gamma / scale**2, rel=1e-9)
+    for start, end in [(0, 80), (10, 300), (120, 400)]:
+        assert scaled.error(start, end) == pytest.approx(
+            reference.error(start, end), rel=1e-4, abs=1e-4
+        )
+
+
+@pytest.mark.parametrize("scale", [1e-6, 1e-3, 1.0, 1e3, 1e6])
+def test_costrbf_scale_invariance_continuous(scale):
+    """For continuous signals the historical median heuristic is unchanged."""
+    signal, _ = pw_constant(n_samples=300, n_features=1, noise_std=1, seed=12)
+    reference = CostRbf().fit(signal)
+    scaled = CostRbf().fit(signal * scale)
+    assert scaled.gamma == pytest.approx(reference.gamma / scale**2, rel=1e-9)
+    assert scaled.error(0, 150) == pytest.approx(reference.error(0, 150), rel=1e-5)
+
+
+@pytest.mark.parametrize("scale", [1e-6, 1.0, 1e6])
+def test_costrbf_default_gamma_equals_median_heuristic(scale):
+    """The default bandwidth is still the inverse median squared distance."""
+    from scipy.spatial.distance import pdist
+
+    signal, _ = pw_constant(n_samples=200, n_features=2, noise_std=1, seed=5)
+    signal = signal * scale
+    cost = CostRbf().fit(signal)
+    median = np.median(pdist(signal.reshape(200, -1), metric="sqeuclidean"))
+    assert cost.gamma == pytest.approx(1.0 / median, rel=1e-9)
+
+
+def test_costrbf_explicit_gamma_is_used():
+    """An explicit bandwidth must be used as is, whatever the signal scale."""
+    signal, _ = pw_constant(n_samples=200, n_features=1, noise_std=1, seed=3)
+    for scale in [1e-6, 1.0, 1e6]:
+        cost = CostRbf(gamma=0.25).fit(signal * scale)
+        assert cost.gamma == 0.25
+        # With a fixed gamma, the kernel is computed from the raw signal, so
+        # the cost does change with the unit (historical behaviour).
+        assert np.isfinite(cost.error(0, 100))
+
+
+def test_costrbf_median_heuristic_ignores_zero_distances():
+    """When more than half of the samples are equal, use the positive distances."""
+    from scipy.spatial.distance import pdist
+
+    rng = np.random.default_rng(1)
+    # 80% of the samples are zero: the median of all pairwise distances is 0,
+    # which used to make the bandwidth fall back to an arbitrary 1.0.
+    signal = np.where(rng.random(200) < 0.8, 0.0, rng.normal(size=200) + 5.0)
+    distances = pdist(signal.reshape(-1, 1), metric="sqeuclidean")
+    assert np.count_nonzero(distances == 0) > distances.size // 2
+    cost = CostRbf().fit(signal)
+    expected = 1.0 / np.median(distances[distances > 0])
+    assert cost.gamma == pytest.approx(expected, rel=1e-9)
+
+
+def test_costrbf_median_heuristic_unchanged_for_continuous_signals():
+    """When few pairs are equal, the historical median heuristic is unchanged."""
+    from scipy.spatial.distance import pdist
+
+    rng = np.random.default_rng(2)
+    signal = rng.normal(size=300)
+    distances = pdist(signal.reshape(-1, 1), metric="sqeuclidean")
+    assert np.count_nonzero(distances == 0) <= distances.size // 2
+    cost = CostRbf().fit(signal)
+    assert cost.gamma == pytest.approx(1.0 / np.median(distances), rel=1e-9)
+
+
+def test_costrbf_constant_signal():
+    """A constant signal has a flat cost (no spurious change point)."""
+    from ruptures.detection import Window
+
+    signal = np.zeros(200)
+    cost = CostRbf().fit(signal)
+    # The cost grows linearly with the segment length when the kernel is
+    # constant (up to the diagonal terms).
+    assert cost.error(0, 50) == pytest.approx(cost.error(50, 100))
+    assert cost.error(0, 50) < cost.error(0, 100)
+    assert len(Window(model="rbf").fit_predict(signal, n_bkps=1)) == 1
+
+
+@pytest.mark.parametrize(
+    "algo_name", ["Window", "Binseg", "BottomUp", "Pelt", "Dynp"]
+)
+def test_costrbf_scale_invariance_segmentation(algo_name):
+    """Default rbf detection gives the same segmentation for any unit."""
+    from ruptures.detection import BottomUp, Dynp, Pelt, Window
+
+    rng = np.random.default_rng(7)
+    n_samples = 800
+    # Sparse counting signal (more than half of the samples are equal).
+    levels = np.repeat(rng.choice([0.0, 2.0, 7.0], size=4), n_samples // 4)
+    signal = np.where(rng.random(n_samples) < 0.12, rng.poisson(levels + 0.5), 0.0)
+
+    algos = {
+        "Window": Window(width=80, model="rbf"),
+        "Binseg": Binseg(model="rbf"),
+        "BottomUp": BottomUp(model="rbf"),
+        "Pelt": Pelt(model="rbf"),
+        "Dynp": Dynp(model="rbf"),
+    }
+    kwargs = {"pen": 2.0} if algo_name == "Pelt" else {"n_bkps": 2}
+    reference = algos[algo_name].fit_predict(signal, **kwargs)
+    for scale in [1e-6, 1e-3, 1e3, 1e6]:
+        result = algos[algo_name].fit_predict(signal * scale, **kwargs)
+        assert list(result) == list(reference)

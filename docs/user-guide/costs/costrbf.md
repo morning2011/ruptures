@@ -16,10 +16,13 @@ $$
 k(x, y) = \exp(-\gamma \| x - y \|^2 )
 $$
 
-where $\| \cdot \|$ is the Euclidean norm and $\gamma>0$ is the so-called bandwidth parameter and is determined according to median heuristics (i.e. equal to the inverse of median of all pairwise distances).
+where $\| \cdot \|$ is the Euclidean norm and $\gamma>0$ is the so-called bandwidth parameter. By default (`gamma=None`), it is determined according to the median heuristic, i.e. equal to the inverse of the median of all pairwise squared distances. When more than half of the samples are identical (e.g. sparse counts or quantized signals, where the median distance is zero), the median of the *positive* pairwise distances is used instead. In both cases the bandwidth has the unit of an inverse squared signal, so multiplying the signal by a constant leaves the kernel — and therefore the segmentation — unchanged. When `gamma` is provided explicitly, that value is used as is.
 
 In a nutshell, this cost function is able to detect changes in the distribution of an iid sequence of random variables.
 Because it is non-parametric, it is performs reasonably well on a wide range of tasks.
+
+!!! note "Memory usage"
+    The full Gram matrix is not stored. Only its cumulative sums along the samples are kept (in single precision), from which the cost of any segment is recovered in linear time. This keeps the memory footprint linear in the number of *pairs* of samples, which is much smaller than the several full-precision copies the previous implementation needed.
 
 ## Usage
 
