@@ -3,11 +3,11 @@ r"""Linear model change."""
 from typing_extensions import Self
 
 import numpy as np
-from numpy.linalg import lstsq
 from numpy.typing import NDArray
 
 from ruptures.base import BaseCost
 from ruptures.costs import NotEnoughPoints
+from ruptures.costs._least_squares import least_squares_cost
 
 
 class CostLinear(BaseCost):
@@ -54,5 +54,4 @@ class CostLinear(BaseCost):
         if end - start < self.min_size:
             raise NotEnoughPoints
         y, X = self.signal[start:end], self.covar[start:end]
-        _, residual, _, _ = lstsq(X, y, rcond=None)
-        return residual.sum()
+        return least_squares_cost(X, y)

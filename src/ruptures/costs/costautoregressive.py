@@ -1,12 +1,12 @@
 import numpy as np
 from numpy.lib.stride_tricks import as_strided
-from numpy.linalg import lstsq
 from numpy.typing import NDArray
 from copy import deepcopy
 from typing_extensions import Self
 
 from ruptures.base import BaseCost
 from ruptures.costs import NotEnoughPoints
+from ruptures.costs._least_squares import least_squares_cost
 
 
 class CostAR(BaseCost):
@@ -68,5 +68,4 @@ class CostAR(BaseCost):
         if end - start < self.min_size:
             raise NotEnoughPoints
         y, X = self.signal[start:end], self.covar[start:end]
-        _, residual, _, _ = lstsq(X, y, rcond=None)
-        return residual.sum()
+        return least_squares_cost(X, y)
